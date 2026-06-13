@@ -177,41 +177,48 @@ class TestPropagateInterests:
         assert np.all(f_matrix >= 0)
     
     def test_different_parameter_values(self):
-        """Test with different alpha and beta values."""
-        # Create simple test data
+        """Test that varying gamma changes the combined authority scores.
+
+        F = Fe + gamma * Fi (ALF paper, Theorem 1). gamma is the knob that trades
+        explainable (Fe) against broader/inferred (Fi) authority; alpha/beta belong to
+        the unimplemented Theorem 1 closed form and are not applied to the 3-pass outputs.
+        We use a 2-hop chain so that Fi is non-zero and gamma actually has an effect.
+        """
+        # Create a 2-hop chain: user1 -> user2 -> authority1, so that the inferred
+        # authority Fi (propagated over a path) is non-zero at authority1.
         follower_data = pd.DataFrame({
-            'follower_id': ['user1'],
-            'followed_id': ['authority1']
+            'follower_id': ['user1', 'user2'],
+            'followed_id': ['user2', 'authority1']
         })
-        
+
         user_interests = pd.DataFrame({
             'user_id': ['user1'],
             'topic': ['AI'],
             'score': [1.0]
         })
-        
+
         graph, sc_matrix, topic_to_idx, user_to_idx = create_graph_and_initial_sc(
             follower_data, user_interests
         )
-        
-        # Test different parameter combinations
+
+        # Vary gamma (the active combination parameter).
         test_params = [
-            {'alpha': 0.1, 'beta': 0.01, 'gamma': 1.0},
-            {'alpha': 0.5, 'beta': 0.1, 'gamma': 1.0},
-            {'alpha': 1.0, 'beta': 0.5, 'gamma': 1.0},
+            {'gamma': 0.0},
+            {'gamma': 1.0},
+            {'gamma': 2.0},
         ]
-        
+
         results = []
         for params in test_params:
             f_matrix = propagate_interests(graph, sc_matrix, topic_to_idx, user_to_idx, params)
             results.append(f_matrix.copy())
-        
+
         # All results should be valid
         for result in results:
-            assert result.shape == (1, 2)
+            assert result.shape == (1, 3)
             assert np.all(result >= 0)
-        
-        # Different parameters should produce different results
+
+        # Different gamma values should produce different results
         assert not np.allclose(results[0], results[1])
         assert not np.allclose(results[1], results[2])
     

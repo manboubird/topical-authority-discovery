@@ -3,17 +3,19 @@
 
 alg_params:
   # Interest Propagation Parameters (Algorithm 1)
-  alpha: 0.1      # Weight parameter for explainable authority (Fe)
-  beta: 0.01      # Weight parameter for inferred authority (Fi) 
-  gamma: 1.0      # Weight parameter for combining scores (F = Fe + Fi)
-  
-  # Authority Assignment Parameters (Section 4.3.3)
-  rho_mid: 0.5    # Mid-point parameter for popularity threshold (50th percentile)
-  tau: 0.1        # Threshold parameter for filtering false positives
-  k_top: 10       # Number of top scores for voting mechanism
+  gamma: 1.0      # Weight on inferred authority Fi when combining F = Fe + gamma * Fi
 
-# Parameter explanations:
-# - alpha, beta, gamma: Following Corollary 2 from ALF paper where beta << alpha << 1 and gamma = 1
-# - rho_mid: Controls the percentile for popularity-based threshold calculation
-# - tau: Additional threshold buffer for filtering low-scoring users
-# - k_top: Number of top users considered in the voting mechanism for FP2 removal
+  # Authority Assignment Parameters (Section 4.3.3)
+  rho_mid: 60.0   # Percentile level for the mid-popularity topic bucket (FP1)
+  tau: 1.5        # Bucket-spacing ratio: tau*rho_pop = rho_mid = rho_tail/tau (FP1)
+  k_top: 5        # Number of top topics per user in the FP2 voting mechanism
+
+# Parameter explanations (ALF paper, Pal et al., WWW 2016):
+# - gamma: Combines explainable (Fe) and broader/inferred (Fi) authority as F = Fe + gamma * Fi
+#   (Theorem 1). The 3-pass Algorithm 1 corresponds to Corollary 2 (beta << alpha << 1, gamma = 1).
+#   Note: alpha/beta belong to the Theorem 1 closed form (not implemented) and are NOT applied
+#   to the 3-pass outputs.
+# - rho_mid / tau: FP1 popularity-bucketed percentile thresholds (Eq. 9). Popular topics use the
+#   smaller rho_pop = rho_mid/tau (more aggressive); tail topics use rho_tail = rho_mid*tau.
+# - k_top: FP2 celebrity filter — the assigned topic must be within the user's top-k topics under
+#   BOTH the F and ZF scorers.

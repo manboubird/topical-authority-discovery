@@ -549,24 +549,30 @@ def propagate_interests(
     - PASS 1: Compute explainable authority scores (Fe)
     - PASS 2: Re-estimate interests (Si) for all users
     - PASS 3: Compute inferred authority scores (Fi)
-    - Final: Combine scores as F = alpha * Fe + beta * Fi
-    
+    - Final: Combine scores as F = Fe + gamma * Fi (ALF paper, Theorem 1;
+      Corollary 2 with gamma = 1 corresponds to Algorithm 1)
+
     Args:
         graph: NetworkX directed graph representing follower relationships
         Sc: Initial topic interest matrix of shape (|T| x |V|)
         topic_to_idx: Mapping from topic names to matrix row indices
         user_to_idx: Mapping from user IDs to matrix column indices
         alg_params: Dictionary containing algorithm parameters:
-            - alpha: Weight parameter for explainable authority (default: 0.1)
-            - beta: Weight parameter for inferred authority (default: 0.01)
-            - gamma: Weight parameter for combining scores (default: 1.0)
-    
+            - gamma: Weight on the inferred ("broader") authority Fi relative to
+              the explainable authority Fe when combining F = Fe + gamma * Fi
+              (default: 1.0). Controls the explainability/breadth trade-off.
+
+    Note:
+        The 3-pass Algorithm 1 is the practical instantiation of the ALF
+        objective in the regime beta << alpha << 1, gamma = 1 (Corollary 2).
+        The alpha/beta parameters belong to the closed-form solution of
+        Theorem 1 (not implemented here) and are intentionally not applied to
+        the pass outputs; only gamma is used to combine Fe and Fi.
+
     Returns:
         np.ndarray: Final authority matrix F of shape (|T| x |V|)
     """
     # Extract parameters with defaults
-    alpha = alg_params.get('alpha', 0.1)
-    beta = alg_params.get('beta', 0.01)
     gamma = alg_params.get('gamma', 1.0)
     
     n_topics, n_users = Sc.shape
@@ -629,8 +635,8 @@ def propagate_interests(
             # Vectorized sum of Si matrices for followers of v
             Fi[:, v_idx] = np.sum(Si[:, follower_indices], axis=1) / nin_v
     
-    # Final authority scores: F = alpha * Fe + beta * Fi
-    F = alpha * Fe + beta * Fi
+    # Final authority scores: F = Fe + gamma * Fi (ALF paper, Theorem 1 / Corollary 2)
+    F = Fe + gamma * Fi
     
     # Log only essential information
     non_zero_fe = np.count_nonzero(Fe)
@@ -740,17 +746,23 @@ def assign_topical_authorities(
         topic_to_idx: Mapping from topic names to matrix row indices
         user_to_idx: Mapping from user IDs to matrix column indices
         alg_params: Dictionary containing algorithm parameters:
-            - rho_mid: Mid-point parameter for popularity threshold (default: 0.5)
-            - tau: Threshold parameter for filtering (default: 0.1)
-            - k_top: Number of top scores for voting mechanism (default: 10)
-    
+            - rho_mid: Percentile level for the mid-popularity topic bucket used
+              in FP1 thresholding (ALF paper sets rho_mid = 60).
+            - tau: Bucket-spacing ratio relating the percentile levels of the
+              popular/mid/tail buckets via tau*rho_pop = rho_mid = rho_tail/tau
+              (ALF paper sets tau = 1.5).
+            - k_top: Number of top topics per user used in the FP2 voting
+              mechanism (ALF paper sets k = 5).
+
     Returns:
         pd.DataFrame: Final authority list with columns (user_id, assigned_topic, authority_score)
     """
-    # Extract parameters with defaults
-    rho_mid = alg_params.get('rho_mid', 0.5)
-    tau = alg_params.get('tau', 0.1)
-    k_top = int(alg_params.get('k_top', 10))
+    from collections import Counter, defaultdict
+
+    # Extract parameters with defaults (ALF paper §4.3.3)
+    rho_mid = alg_params.get('rho_mid', 60.0)
+    tau = alg_params.get('tau', 1.5)
+    k_top = int(alg_params.get('k_top', 5))
     
     n_topics, n_users = wzf.shape
     
@@ -779,41 +791,84 @@ def assign_topical_authorities(
                 'topic_name': idx_to_topic[best_topic_indices[user_idx]]
             })
     
-    # Step 2: FP1 removal - Filter low-scoring users using popularity-based thresholds
+    # Step 2: FP1 removal - Filter low-scoring "tail" users using popularity-bucketed
+    # percentile thresholds (ALF paper §4.3.3, Eq. 9).
+    #
+    # For each topic t, with n_t users assigned to it and their wZF scores sorted in
+    # descending order, the threshold is theta_t = wZF_{t, q_t} where q_t = floor(rho/100 * n_t).
+    # The percentile level rho depends on the topic's popularity bucket, related by
+    # tau*rho_pop = rho_mid = rho_tail/tau. Popular topics (large n_t) use the smaller
+    # rho_pop (more aggressive filtering); tail topics (small n_t) use the larger rho_tail
+    # (less aggressive), which avoids both ineffective filtering of popular topics and
+    # over-filtering of niche ones.
+    rho_pop = rho_mid / tau
+    rho_tail = rho_mid * tau
+
+    # n_t per topic, and the descending wZF scores of users assigned to each topic.
+    topic_counts = Counter(a['topic_idx'] for a in assigned_topics)
+    topic_assigned_scores = defaultdict(list)
+    for a in assigned_topics:
+        topic_assigned_scores[a['topic_idx']].append(a['wzf_score'])
+    topic_sorted_desc = {
+        t: np.sort(np.asarray(scores))[::-1]
+        for t, scores in topic_assigned_scores.items()
+    }
+
+    # Bucket topics into tail/mid/popular by terciles of n_t. With fewer than three
+    # distinct topics we cannot form meaningful buckets, so fall back to the least
+    # aggressive level (rho_tail) for every topic.
+    nt_values = np.asarray(sorted(topic_counts.values()))
+    if len(nt_values) >= 3:
+        p33, p67 = np.percentile(nt_values, [100.0 / 3.0, 200.0 / 3.0])
+    else:
+        p33 = p67 = np.inf
+
+    def rho_for_topic(n_t: int) -> float:
+        if n_t <= p33:
+            return rho_tail   # tail bucket: least aggressive
+        elif n_t <= p67:
+            return rho_mid
+        return rho_pop        # popular bucket: most aggressive
+
     filtered_assignments = []
-    
     for assignment in assigned_topics:
         topic_idx = assignment['topic_idx']
         wzf_score = assignment['wzf_score']
-        
-        # Calculate popularity-based threshold θt
-        topic_scores = wzf[topic_idx, :]
-        non_zero_scores = topic_scores[topic_scores > 0]
-        
-        if len(non_zero_scores) > 0:
-            sorted_scores = np.sort(non_zero_scores)
-            mid_idx = int(len(sorted_scores) * rho_mid)
-            theta_t = sorted_scores[mid_idx] + tau if mid_idx < len(sorted_scores) else sorted_scores[-1] + tau
-            
-            if wzf_score >= theta_t:
-                filtered_assignments.append(assignment)
+
+        n_t = topic_counts[topic_idx]
+        sorted_desc = topic_sorted_desc[topic_idx]
+
+        rho = rho_for_topic(n_t)
+        q_t = int((rho / 100.0) * n_t)
+        q_t = min(q_t, len(sorted_desc) - 1)
+        theta_t = sorted_desc[q_t]
+
+        if wzf_score >= theta_t:
+            filtered_assignments.append(assignment)
     
-    # Step 3: FP2 removal - Voting mechanism with top-k scores (vectorized)
+    # Step 3: FP2 removal - Celebrity voting mechanism (ALF paper §4.3.3).
+    #
+    # For an assignment (user, t) we rank the USER'S TOPICS (not the topic's users) by
+    # the F and ZF scorers, and retain the assignment only if topic t appears within the
+    # user's top-k under BOTH scorers. Intuition: if a celebrity is assigned a niche topic
+    # it will not appear in the top-k of her F scores; if assigned a popular topic it will
+    # not appear in the top-k of her ZF scores. The paper finds k = 5 works best.
     final_assignments = []
-    
+    k = min(k_top, n_topics)
+
     for assignment in filtered_assignments:
         topic_idx = assignment['topic_idx']
         user_idx = assignment['user_idx']
-        
-        # Get top-k users for this topic based on F and ZF scores
-        topic_f_scores = F[topic_idx, :]
-        topic_zf_scores = ZF[topic_idx, :]
-        
-        top_k_f_indices = np.argsort(topic_f_scores)[-k_top:]
-        top_k_zf_indices = np.argsort(topic_zf_scores)[-k_top:]
-        
-        # Check if user is in top-k for at least one metric
-        if user_idx in top_k_f_indices or user_idx in top_k_zf_indices:
+
+        # Rank this user's topics by each scorer.
+        user_f_scores = F[:, user_idx]
+        user_zf_scores = ZF[:, user_idx]
+
+        top_k_f_topics = np.argsort(user_f_scores)[-k:]
+        top_k_zf_topics = np.argsort(user_zf_scores)[-k:]
+
+        # Retain only if the assigned topic is top-k for the user under BOTH scorers.
+        if topic_idx in top_k_f_topics and topic_idx in top_k_zf_topics:
             final_assignments.append(assignment)
     
     # Step 4: Create final DataFrame
